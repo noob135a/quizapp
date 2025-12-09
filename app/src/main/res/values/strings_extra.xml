@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Формат отображения очков (например: "125 оч.") -->
+    <string name="score_format">%d очков</string>
+</resources>

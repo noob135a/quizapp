@@ -1,6 +1,5 @@
 package com.example.quizapp;
 
-import android.content.DialogInterface;
 import android.content.Intent;
 import android.database.Cursor;
 import android.media.MediaPlayer;
@@ -22,14 +21,16 @@ import android.widget.VideoView;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
-import com.example.quizapp.QuizApplication;
 import com.example.quizapp.p2p.ConnectionType;
 import com.example.quizapp.p2p.EmoteAction;
 import com.example.quizapp.p2p.GameDataModel;
 import com.example.quizapp.p2p.P2PConnectionSingleton;
 import com.example.quizapp.p2p.P2PManager;
 import com.example.quizapp.p2p.PlayerAnswer;
-import com.example.quizapp.QuizDatabaseHelper;
+import com.example.quizapp.persistence.PersistenceManager;
+import com.example.quizapp.multiplayer.GameMultiplayerController;
+import com.example.quizapp.p2p.P2PRawConnection;
+import com.example.quizapp.multiplayer.ReliableMultiplayerConnection;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -38,50 +39,49 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * GameActivity — turn-based PvP behavior:
- * - host answers first; client shows waiting screen (waiting_screen.mp4 animation)
- * - after host answers, client receives host's ANSWER_SUBMITTED and becomes active (shows same question)
- * - after client answers, host receives client's ANSWER_SUBMITTED and advances to next question (host active)
- * - timer expiry counts as wrong answer (selectedOption = 0) and marks red indicator
- * - emotes: only owned emotes can be used; EMOTE_USED is synchronized to opponent and shown on both sides
- * - when a player disconnects/exits mid-game, the remaining player gets +20 points
+ * GameActivity — интегрирована с надёжным мультиплеером, но также сохраняет совместимость
+ * с оригинальными обменами GameDataModel (START_GAME/ANSWER_SUBMITTED/EMOTE_USED/GAME_OVER),
+ * чтобы клиент получал список вопросов от хоста.
  */
-public class GameActivity extends AppCompatActivity implements P2PManager.ConnectionListener {
-
+public class GameActivity extends AppCompatActivity {
     private static final String TAG = "GameActivity";
     private static final int TOTAL_QUESTIONS = 5;
     private static final long TIMER_DURATION_MS = 15000;
 
-    // UI elements
+    // UI
     private TextView tvQuestion, tvTimer, tvPlayerName, tvOpponentName;
     private TextView tvPlayerStats, tvOpponentStats;
     private Button[] answerButtons = new Button[4];
     private LinearLayout llPlayerIndicators, llOpponentIndicators;
     private View vWaitingScreen, vGameContent;
-    private VideoView vvEmoteDisplay, vvOpponentEmoteDisplay;
+    private VideoView vvEmoteDisplay, vvOpponentEmoteDisplay, vvWaitingScreen;
 
-    // P2P and game state
+    // P2P and reliable stack
     private P2PManager p2pManager;
     private boolean isPvpMode;
     private String localPlayerName;
     private String opponentName = "Противник";
     private boolean isMyTurn = false;
     private boolean amHost = false;
+
+    // Game state
     private int currentQuestionIndex = 0;
     private int localPlayerScore = 0;
     private int opponentScore = 0;
-
-    // Per-question flags
     private boolean hostAnsweredCurrent = false;
     private boolean clientAnsweredCurrent = false;
-
-    // Questions
     private List<Question> currentQuestions = new ArrayList<>();
     private CountDownTimer gameTimer;
     private boolean gameInProgress = false;
 
-    // Owned emotes
+    // owned emotes
     private Set<String> ownedEmotes = new HashSet<>();
+
+    // Reliable components
+    private P2PRawConnection rawConnection;
+    private ReliableMultiplayerConnection reliableConnection;
+    private GameMultiplayerController gameController;
+    private PersistenceManager persistence;
 
     private static class Question implements Serializable {
         private static final long serialVersionUID = 1L;
@@ -121,32 +121,193 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
                 finish();
                 return;
             }
-            // ensure callbacks come here
-            p2pManager.initialize(this, this);
 
-            // Request remote name in case we missed it
-            try { p2pManager.sendMessage("REQUEST_PLAYER_NAME"); } catch (Exception ignored) {}
+            persistence = new PersistenceManager(this);
+            rawConnection = new P2PRawConnection(p2pManager, this);
+            reliableConnection = new ReliableMultiplayerConnection(rawConnection);
 
-            // Load owned emotes
-            loadOwnedEmotes();
+            // Регистрация listener'а для старых GameDataModel сообщений (START_GAME/ANSWER_SUBMITTED/...)
+            rawConnection.setOnGameDataListener(new P2PRawConnection.GameDataListener() {
+                @Override
+                public void onGameDataReceived(GameDataModel model) {
+                    runOnUiThread(() -> {
+                        switch (model.type) {
+                            case START_GAME:
+                                if (model.data instanceof List) {
+                                    try {
+                                        currentQuestions.clear();
+                                        currentQuestions.addAll((List<Question>) model.data);
+                                        gameInProgress = true;
+                                        // клиент остаётся в ожидании хода — хост отправит TURN/INIT через reliable
+                                        if (!amHost) {
+                                            isMyTurn = false;
+                                            stopWaitingVideo();
+                                            showWaitingScreen();
+                                        }
+                                    } catch (ClassCastException e) {
+                                        Log.e(TAG, "Error casting START_GAME data", e);
+                                        endGame();
+                                    }
+                                }
+                                break;
+                            case ANSWER_SUBMITTED:
+                                if (model.data instanceof PlayerAnswer) {
+                                    PlayerAnswer pa = (PlayerAnswer) model.data;
+                                    ImageView indicator = (ImageView) llOpponentIndicators.getChildAt(pa.questionIndex);
+                                    if (indicator != null) indicator.setColorFilter(getColor(pa.isCorrect ? R.color.colorIndicatorGreen : R.color.colorIndicatorRed));
 
-            // Host behavior: host should prepare questions and send them to client, then show first question
-            if (amHost) {
-                loadQuestionsFromDB();
-                if (!currentQuestions.isEmpty()) {
-                    gameInProgress = true;
-                    // send START_GAME to client (questions)
-                    p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.START_GAME, (Serializable) currentQuestions));
-                    // host shows first question immediately
-                    showQuestion(currentQuestionIndex);
+                                    if (amHost) {
+                                        if (pa.isCorrect) opponentScore += 25;
+                                        clientAnsweredCurrent = true;
+                                        if (hostAnsweredCurrent) {
+                                            new Handler(Looper.getMainLooper()).postDelayed(GameActivity.this::moveToNextQuestion, 800);
+                                        }
+                                    } else {
+                                        if (pa.isCorrect) opponentScore += 25;
+                                        hostAnsweredCurrent = true;
+                                        isMyTurn = true;
+                                        stopWaitingVideo();
+                                        showQuestion(currentQuestionIndex);
+                                    }
+                                }
+                                break;
+                            case EMOTE_USED:
+                                if (model.data instanceof EmoteAction) {
+                                    String emoteId = ((EmoteAction) model.data).emoteName;
+                                    showOpponentEmote(emoteId);
+                                }
+                                break;
+                            case GAME_OVER:
+                                if (gameInProgress) endGame();
+                                break;
+                        }
+                    });
+                }
+            });
+
+            // UI listener для надёжного контроллера ходов
+            GameMultiplayerController.GameUIListener uiListener = new GameMultiplayerController.GameUIListener() {
+                @Override public void onYourTurn() {
+                    runOnUiThread(() -> {
+                        isMyTurn = true;
+                        stopWaitingVideo();
+                        // Если вопросов ещё нет на хосте — загрузим и отправим их клиенту
+                        if (amHost && currentQuestions.isEmpty()) {
+                            loadQuestionsFromDB();
+                            if (!currentQuestions.isEmpty()) {
+                                gameInProgress = true;
+                                // отправляем START_GAME старым форматом, чтобы более старые клиенты тоже получили вопросы
+                                try { p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.START_GAME, (Serializable) currentQuestions)); } catch (Exception ignored) {}
+                            } else {
+                                Toast.makeText(GameActivity.this, "Не удалось загрузить вопросы для PVP.", Toast.LENGTH_LONG).show();
+                                endGame();
+                                return;
+                            }
+                        }
+                        showQuestion(currentQuestionIndex);
+                    });
+                }
+                @Override public void onWaitingTurn() {
+                    runOnUiThread(() -> {
+                        isMyTurn = false;
+                        stopWaitingVideo();
+                        showWaitingScreen();
+                    });
+                }
+                @Override public void onScoresUpdated(int hostScore, int clientScore) {
+                    runOnUiThread(() -> {
+                        if (amHost) { localPlayerScore = hostScore; opponentScore = clientScore; }
+                        else { localPlayerScore = clientScore; opponentScore = hostScore; }
+                        tvPlayerStats.setText(getString(R.string.score_format, localPlayerScore));
+                        tvOpponentStats.setText(getString(R.string.score_format, opponentScore));
+                    });
+                }
+                @Override public void onGameOver(int hostScore, int clientScore) {
+                    runOnUiThread(() -> {
+                        if (amHost) { localPlayerScore = hostScore; opponentScore = clientScore; }
+                        else { localPlayerScore = clientScore; opponentScore = hostScore; }
+                        boolean isWinner = localPlayerScore > opponentScore;
+                        String message;
+                        if (localPlayerScore == opponentScore) message = "Ничья";
+                        else message = isWinner ? "Победа!" : "Поражение!";
+                        QuizApplication.getInstance().playSound(isWinner ? R.raw.victory : R.raw.defeat);
+                        saveGameResults(isWinner);
+                        Intent resultsIntent = new Intent(GameActivity.this, EndGameActivity.class);
+                        resultsIntent.putExtra("MESSAGE", message);
+                        resultsIntent.putExtra("IS_WINNER", isWinner);
+                        resultsIntent.putExtra("LOCAL_SCORE", localPlayerScore);
+                        resultsIntent.putExtra("OPPONENT_SCORE", opponentScore);
+                        startActivity(resultsIntent);
+                        finish();
+                    });
+                }
+            };
+
+            gameController = new GameMultiplayerController(reliableConnection, uiListener, amHost, persistence);
+
+            // State listener: когда raw соединение установлено -> хост стартует контроллер
+            rawConnection.setOnConnectionStateListener(new com.example.quizapp.multiplayer.RawConnection.OnConnectionStateListener() {
+                @Override public void onConnected() {
+                    // когда соединение поднято — если хост, гарантируем, что вопросы загружены и отправлены
+                    if (amHost) {
+                        // загрузка и отправка вопросов выполняется в onYourTurn() при первом вызове,
+                        // но можно также прогрузить прямо здесь и отправить START_GAME старым способом:
+                        if (currentQuestions.isEmpty()) {
+                            loadQuestionsFromDB();
+                            if (!currentQuestions.isEmpty()) {
+                                gameInProgress = true;
+                                try { p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.START_GAME, (Serializable) currentQuestions)); } catch (Exception ignored) {}
+                            } else {
+                                runOnUiThread(() -> {
+                                    Toast.makeText(GameActivity.this, "Не удалось загрузить вопросы для PVP.", Toast.LENGTH_LONG).show();
+                                    endGame();
+                                });
+                                return;
+                            }
+                        }
+                        // Запускаем контроллер (устанавливает первый ход — host)
+                        gameController.startGame();
+                    } else {
+                        runOnUiThread(() -> {
+                            stopWaitingVideo();
+                            showWaitingScreen();
+                        });
+                    }
+                }
+                @Override public void onDisconnected() {
+                    runOnUiThread(() -> {
+                        if (gameInProgress) {
+                            Toast.makeText(GameActivity.this, "Противник отключился", Toast.LENGTH_LONG).show();
+                            localPlayerScore += 20;
+                            gameController.forceGameOver();
+                        }
+                    });
+                }
+            });
+
+            // Если соединение уже поднято — стартуем
+            if (rawConnection.isConnected()) {
+                if (amHost) {
+                    // убедимся, что вопросы загружены и отправлены
+                    if (currentQuestions.isEmpty()) {
+                        loadQuestionsFromDB();
+                        if (!currentQuestions.isEmpty()) {
+                            gameInProgress = true;
+                            try { p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.START_GAME, (Serializable) currentQuestions)); } catch (Exception ignored) {}
+                        } else {
+                            Toast.makeText(this, "Не удалось загрузить вопросы для PVP.", Toast.LENGTH_LONG).show();
+                            endGame();
+                        }
+                    }
+                    gameController.startGame();
                 } else {
-                    Toast.makeText(this, "Не удалось загрузить вопросы для PVP.", Toast.LENGTH_LONG).show();
-                    endGame();
+                    showWaitingScreen();
                 }
             } else {
-                // client: do NOT show question at start; wait for host's START_GAME and host's first ANSWER_SUBMITTED to trigger client turn
                 showWaitingScreen();
             }
+
+            loadOwnedEmotes();
         } else {
             setupSinglePlayerMode();
         }
@@ -168,6 +329,7 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
 
         vvEmoteDisplay = findViewById(R.id.vv_emote_display);
         vvOpponentEmoteDisplay = findViewById(R.id.vv_opponent_emote_display);
+        vvWaitingScreen = findViewById(R.id.vv_waiting_screen);
 
         answerButtons[0] = findViewById(R.id.btn_option_1);
         answerButtons[1] = findViewById(R.id.btn_option_2);
@@ -177,7 +339,6 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
         for (int i = 0; i < 4; i++) {
             final int optionIndex = i + 1;
             answerButtons[i].setOnClickListener(v -> {
-                // only allow answering when it's player's turn in PvP
                 if (!isPvpMode || isMyTurn) handleAnswerSubmission(optionIndex);
             });
         }
@@ -305,7 +466,6 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
             answerButtons[i].setBackgroundColor(getColor(R.color.colorDefaultButton));
         }
 
-        // stop waiting video if any
         stopWaitingVideo();
 
         vWaitingScreen.setVisibility(View.GONE);
@@ -321,18 +481,14 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
         TextView vsText = findViewById(R.id.tv_vs_screen);
         vsText.setText(R.string.waiting_for_opponent);
 
-        // Play waiting video if available (resource raw/waiting_screen.mp4)
         int waitingRes = getResources().getIdentifier("waiting_screen", "raw", getPackageName());
-        if (waitingRes != 0 && vvOpponentEmoteDisplay != null) {
-            vvOpponentEmoteDisplay.setVisibility(View.VISIBLE);
+        if (waitingRes != 0 && vvWaitingScreen != null) {
+            vvWaitingScreen.setVisibility(View.VISIBLE);
             Uri uri = Uri.parse("android.resource://" + getPackageName() + "/" + waitingRes);
-            vvOpponentEmoteDisplay.setVideoURI(uri);
-            vvOpponentEmoteDisplay.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer mp) {
-                    mp.setLooping(true);
-                    vvOpponentEmoteDisplay.start();
-                }
+            vvWaitingScreen.setVideoURI(uri);
+            vvWaitingScreen.setOnPreparedListener(mp -> {
+                mp.setLooping(true);
+                vvWaitingScreen.start();
             });
         } else {
             Animation anim = new AlphaAnimation(0.0f, 1.0f);
@@ -347,6 +503,10 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
     }
 
     private void stopWaitingVideo() {
+        if (vvWaitingScreen != null && vvWaitingScreen.isPlaying()) {
+            vvWaitingScreen.stopPlayback();
+            vvWaitingScreen.setVisibility(View.GONE);
+        }
         if (vvOpponentEmoteDisplay != null && vvOpponentEmoteDisplay.isPlaying()) {
             vvOpponentEmoteDisplay.stopPlayback();
             vvOpponentEmoteDisplay.setVisibility(View.GONE);
@@ -363,7 +523,6 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
                 tvTimer.setText(getString(R.string.timer_format, seconds));
             }
             @Override public void onFinish() {
-                // treat timeout as wrong answer (0)
                 handleAnswerSubmission(0);
             }
         }.start();
@@ -386,7 +545,6 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
             return;
         }
 
-        // PvP
         stopTimer();
         Question q = currentQuestions.get(currentQuestionIndex);
         boolean isCorrect = selectedOption > 0 && selectedOption == q.answerNum;
@@ -400,30 +558,16 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
             QuizApplication.getInstance().playSound(R.raw.incorrect);
         }
 
-        PlayerAnswer answer = new PlayerAnswer(currentQuestionIndex, selectedOption, isCorrect, true);
+        // Уведомляем контроллер о локальном ответе (reliable layer отправит ANSWER и TURN)
+        if (gameController != null) gameController.onLocalAnswer(isCorrect);
 
-        // mark answered locally
         if (amHost) hostAnsweredCurrent = true; else clientAnsweredCurrent = true;
 
-        // send answer to opponent
-        try {
-            p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.ANSWER_SUBMITTED, answer));
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to send ANSWER_SUBMITTED", e);
-        }
-
-        // show waiting screen
         isMyTurn = false;
         stopWaitingVideo();
         showWaitingScreen();
     }
 
-    /**
-     * Update UI for a submitted answer.
-     * @param selectedOption selected by player (0 = timeout/no answer)
-     * @param correctOption correct answer index
-     * @param isLocal whether it's the local player's indicator (true) or opponent's (false)
-     */
     private void updateAnswerUI(int selectedOption, int correctOption, boolean isLocal) {
         for (int i = 0; i < 4; i++) {
             if (i + 1 == correctOption) {
@@ -442,111 +586,20 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
     }
 
     private void moveToNextQuestion() {
-        // Called by host to advance after both answered, or by singleplayer flow
         currentQuestionIndex++;
         hostAnsweredCurrent = false;
         clientAnsweredCurrent = false;
         stopWaitingVideo();
         if (currentQuestionIndex < TOTAL_QUESTIONS) {
             if (isPvpMode) {
-                if (amHost) {
-                    isMyTurn = true;
-                    showQuestion(currentQuestionIndex);
-                } else {
-                    isMyTurn = false;
-                    showWaitingScreen();
-                }
+                vGameContent.setVisibility(View.GONE);
+                showWaitingScreen();
             } else {
                 showQuestion(currentQuestionIndex);
             }
         } else {
             endGame();
         }
-    }
-
-    @Override
-    public void onDataReceived(Serializable data) {
-        runOnUiThread(() -> {
-            // handle PLAYER_NAME string
-            if (data instanceof String) {
-                String s = (String) data;
-                if (s.startsWith("PLAYER_NAME:")) {
-                    String remoteName = s.substring("PLAYER_NAME:".length()).trim();
-                    if (!remoteName.isEmpty()) {
-                        opponentName = remoteName;
-                        tvOpponentName.setText(opponentName);
-                        TextView vsText = findViewById(R.id.tv_vs_screen);
-                        if (vsText != null) vsText.setText(String.format("%s VS %s", localPlayerName, opponentName));
-                    }
-                    return;
-                }
-            }
-
-            if (!(data instanceof GameDataModel)) return;
-            GameDataModel model = (GameDataModel) data;
-
-            switch (model.type) {
-                case START_GAME:
-                    // Client receives the whole question list but should stay waiting until host answers
-                    if (model.data instanceof List) {
-                        currentQuestions.clear();
-                        try {
-                            currentQuestions.addAll((List<Question>) model.data);
-                            gameInProgress = true;
-                            // ensure client shows waiting screen at start
-                            if (!amHost) {
-                                isMyTurn = false;
-                                stopWaitingVideo();
-                                showWaitingScreen();
-                            }
-                        } catch (ClassCastException e) {
-                            Log.e(TAG, "Error casting START_GAME data", e);
-                            endGame();
-                        }
-                    }
-                    break;
-
-                case ANSWER_SUBMITTED:
-                    if (model.data instanceof PlayerAnswer) {
-                        PlayerAnswer pa = (PlayerAnswer) model.data;
-                        // Update opponent indicator and score if correct
-                        ImageView indicator = (ImageView) llOpponentIndicators.getChildAt(pa.questionIndex);
-                        if (indicator != null) indicator.setColorFilter(getColor(pa.isCorrect ? R.color.colorIndicatorGreen : R.color.colorIndicatorRed));
-
-                        if (amHost) {
-                            // Host receives client's answer -> update opponentScore and then proceed to next question
-                            if (pa.isCorrect) opponentScore += 25;
-                            clientAnsweredCurrent = true;
-                            // If host already answered this question -> both answered -> host moves to next question
-                            if (hostAnsweredCurrent) {
-                                // small delay for UX
-                                new Handler(Looper.getMainLooper()).postDelayed(this::moveToNextQuestion, 800);
-                            }
-                        } else {
-                            // Client receives host's answer -> update opponentScore and now it's client's turn for same question
-                            if (pa.isCorrect) opponentScore += 25;
-                            hostAnsweredCurrent = true;
-                            // client becomes active
-                            isMyTurn = true;
-                            stopWaitingVideo();
-                            showQuestion(currentQuestionIndex);
-                        }
-                    }
-                    break;
-
-                case EMOTE_USED:
-                    if (model.data instanceof EmoteAction) {
-                        String emoteId = ((EmoteAction) model.data).emoteName;
-                        // Show emote on opponent area
-                        showOpponentEmote(emoteId);
-                    }
-                    break;
-
-                case GAME_OVER:
-                    if (gameInProgress) endGame();
-                    break;
-            }
-        });
     }
 
     private void endGame() {
@@ -558,7 +611,8 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
         boolean isWinner = localPlayerScore > opponentScore;
         String message;
         if (isPvpMode) {
-            message = isWinner ? "Победа!" : (localPlayerScore == opponentScore ? "Ничья" : "Поражение!");
+            if (localPlayerScore == opponentScore) message = "Ничья";
+            else message = isWinner ? "Победа!" : "Поражение!";
             QuizApplication.getInstance().playSound(isWinner ? R.raw.victory : R.raw.defeat);
         } else {
             message = localPlayerScore > 0 ? "Одиночная игра завершена" : "Игра провалена.";
@@ -567,8 +621,8 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
 
         saveGameResults(isWinner);
 
-        if (isPvpMode && p2pManager != null) {
-            try { p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.GAME_OVER, null)); } catch (Exception ignored) {}
+        if (isPvpMode && rawConnection != null && reliableConnection != null) {
+            if (gameController != null) gameController.forceGameOver();
             P2PConnectionSingleton.getInstance().clear();
         }
 
@@ -602,12 +656,10 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
         builder.setTitle("Выберите эмоцию");
         builder.setItems(displayNames, (dialog, which) -> {
             String selectedEmoteId = ownedArray[which];
-            // Normalize id to resource name (strip "emote_" prefix and extension if present)
             String resName = normalizeEmoteIdToResourceName(selectedEmoteId);
-            // Local play
             showLocalEmote(resName);
-            // send to opponent
-            if (isPvpMode && p2pManager != null) {
+            // Старый формат EMOTE_USED отправляем напрямую через p2pManager (best-effort)
+            if (p2pManager != null) {
                 try {
                     p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.EMOTE_USED, new EmoteAction(resName)));
                 } catch (Exception e) {
@@ -621,10 +673,8 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
     private String normalizeEmoteIdToResourceName(String id) {
         if (id == null) return "";
         String res = id;
-        // remove extension
         int dot = res.lastIndexOf('.');
         if (dot > 0) res = res.substring(0, dot);
-        // remove "emote_" prefix if present
         if (res.startsWith("emote_")) res = res.substring("emote_".length());
         return res;
     }
@@ -637,12 +687,9 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
             videoView.setVisibility(View.VISIBLE);
             Uri uri = Uri.parse("android.resource://" + getPackageName() + "/" + resourceId);
             videoView.setVideoURI(uri);
-            videoView.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer mp) {
-                    mp.setLooping(false);
-                    videoView.start();
-                }
+            videoView.setOnPreparedListener(mp -> {
+                mp.setLooping(false);
+                videoView.start();
             });
             videoView.setOnCompletionListener(mp -> videoView.setVisibility(View.GONE));
         } else {
@@ -650,44 +697,16 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
         }
     }
 
-    private void showLocalEmote(String emoteName) {
-        playEmoteVideo(vvEmoteDisplay, emoteName);
-    }
-
-    private void showOpponentEmote(String emoteName) {
-        playEmoteVideo(vvOpponentEmoteDisplay, emoteName);
-    }
-
-    @Override public void onConnected(String deviceName, ConnectionType type) {}
-    @Override public void onConnectionFailed(String message) {
-        runOnUiThread(() -> {
-            if (isPvpMode) {
-                Toast.makeText(this, "P2P Ошибка: " + message, Toast.LENGTH_LONG).show();
-                endGame();
-            }
-        });
-    }
-
-    @Override
-    public void onDisconnected(String reason) {
-        runOnUiThread(() -> {
-            if (isPvpMode && gameInProgress) {
-                Toast.makeText(this, "Противник отключился: " + reason, Toast.LENGTH_LONG).show();
-                // award remaining player 20 points (as requested)
-                localPlayerScore += 20;
-                endGame();
-            }
-        });
-    }
-
-    @Override public void onDeviceFound(String deviceName, String deviceAddress) {}
-    @Override public void onDeviceLost(String deviceAddress) {}
+    private void showLocalEmote(String emoteName) { playEmoteVideo(vvEmoteDisplay, emoteName); }
+    private void showOpponentEmote(String emoteName) { playEmoteVideo(vvOpponentEmoteDisplay, emoteName); }
 
     @Override protected void onDestroy() {
         super.onDestroy();
         if (gameTimer != null) gameTimer.cancel();
         stopWaitingVideo();
         QuizApplication.getInstance().startBackgroundMusic();
+        if (reliableConnection != null) reliableConnection.close();
+        if (rawConnection != null) rawConnection.close();
     }
 
     @Override public void onBackPressed() {
@@ -695,12 +714,11 @@ public class GameActivity extends AppCompatActivity implements P2PManager.Connec
                 .setTitle("Выход из игры")
                 .setMessage("Вы уверены, что хотите выйти? Вы проиграете игру.")
                 .setPositiveButton("Выйти", (dialog, which) -> {
-                    // If quitting during PvP, inform opponent by best-effort GAME_OVER
-                    if (isPvpMode && p2pManager != null) {
-                        try { p2pManager.sendMessage(new GameDataModel(GameDataModel.DataType.GAME_OVER, null)); } catch (Exception ignored) {}
+                    if (isPvpMode && gameController != null) {
+                        gameController.forceGameOver();
                     }
                     localPlayerScore = 0;
-                    opponentScore = isPvpMode ? 20 : 0; // if leaving, opponent will get 20
+                    opponentScore = isPvpMode ? 20 : 0;
                     endGame();
                 })
                 .setNegativeButton("Отмена", null)

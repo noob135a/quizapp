@@ -13,7 +13,8 @@ public class GameDataModel implements Serializable {
         QUESTION_INDEX, // Текущий индекс вопроса
         ANSWER_SUBMITTED, // Ответ игрока
         EMOTE_USED,     // Использование эмоции
-        GAME_OVER       // Конец игры
+        GAME_OVER,       // Конец игры
+        FIRST_TURN
     }
 
     public final DataType type;
